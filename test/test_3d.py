@@ -41,9 +41,15 @@ def make_args(**overrides):
 def run_test_case(**overrides):
     return run_from_args(make_args(**overrides))
 
-def test_helm_poisson(components=False):
-    results = run_test_case(domain='square', pde='poisson', bc='log_dist', test_components=components)
+def test_helm_poisson():
+    results = run_test_case(domain='square', pde='poisson', bc='log_dist')
+    assert not results["dom"].hps.interpolate  # no mixed terms: drop-corner faces
     assert results["info"]['trueres_solve_superLU'] < 5e-5
 
 def test_interpolation():
-    test_helm_poisson(components=True)
+    # Nonzero mixed terms (c12 = c13 = c23 = 1/3) with u = 1/r exact select the
+    # Gauss-Legendre face route. (test_components, which this test used to pass,
+    # is parsed but no longer read by anything, so it never reached this route.)
+    results = run_test_case(domain='square', pde='mixed', bc='log_dist')
+    assert results["dom"].hps.interpolate
+    assert results["info"]['trueres_solve_superLU'] < 5e-5

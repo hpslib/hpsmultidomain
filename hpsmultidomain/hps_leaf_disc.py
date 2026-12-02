@@ -55,12 +55,12 @@ def gauss(p):
     - p: The polynomial degree
     
     Returns:
-    - x: The Gaussian points
+    - x: The Gaussian points (roots of the degree-p Legendre polynomial), real and ascending
     """
-    lcoeff     = np.zeros(p+1)
-    lcoeff[-1] = 1
-
-    return legendre.legroots(lcoeff)
+    # leggauss always returns real float64 nodes. legendre.legroots does not:
+    # NumPy 2.5 returns complex128 roots (zero imaginary part), which made every
+    # interpolation matrix complex and broke the Gauss-node route for real problems.
+    return legendre.leggauss(int(p))[0]
 
 def diag_mult(diag,M):
     """
@@ -93,9 +93,7 @@ def get_loc_interp_2d(p, q, l):
 
     #print(get_legendre_row(0, croots))
 
-    lcoeff     = np.zeros(q+1)
-    lcoeff[-1] = 1
-    lroots     = legendre.legroots(lcoeff)
+    lroots     = gauss(q)
 
     # Vandermonde-based approach:
 
@@ -133,12 +131,8 @@ def get_loc_interp_3d(p, q, l):
     croots2    = np.flip(croots2)
     croots2d   = np.array([np.repeat(croots1, p[1]), np.hstack([croots2]*p[0])])
 
-    lcoeff1     = np.zeros(q[0]+1)
-    lcoeff2     = np.zeros(q[1]+1)
-    lcoeff1[-1] = 1
-    lcoeff2[-1] = 1
-    lroots1     = legendre.legroots(lcoeff1)
-    lroots2     = legendre.legroots(lcoeff2)
+    lroots1     = gauss(q[0])
+    lroots2     = gauss(q[1])
     #lroots[1:-1] = croots[1:-1]
     lroots2d = np.array([np.repeat(lroots1, q[1]), np.hstack([lroots2]*q[0])])
 
