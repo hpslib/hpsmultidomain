@@ -29,10 +29,43 @@ def batched_meshgrid(b, npoints, I, J):
     zz2 = torch.transpose(zz2, -1, -2)  # Correcting the orientation
     return zz1, zz2
 
+# Leaf face nodes. Everything downstream of HPS_Multidomain keys off its
+# `interpolate` attribute (True for Gauss faces), so this choice is made once here.
+#   'auto'      Gauss-Legendre faces if the operator has a mixed second-order term
+#               (any of c12, c13, c23 is not None), drop-corner Chebyshev faces otherwise.
+#   'gauss'     Gauss-Legendre faces always: q = p-1 nodes per face dimension, leaf data
+#               moved to and from the Chebyshev boundary by interpolation (Interp_mat*).
+#               No ItI maps or uncondensed assembly; with Neumann faces, needs a Dirichlet
+#               face (Domain_Driver._require_neumann_faces_factorizable).
+#   'chebyshev' Drop-corner Chebyshev faces always: q = p-2 face-interior nodes. Cannot
+#               represent mixed derivatives, so an operator with c12/c13/c23 is refused.
+BOUNDARY_NODES = ('auto', 'gauss', 'chebyshev')
+
+
+def has_mixed_terms(pdo, d):
+    """True if any mixed second-order coefficient is present (not None), even if zero."""
+    names = ('c12',) if d == 2 else ('c12', 'c13', 'c23')
+    return any(getattr(pdo, name, None) is not None for name in names)
+
+
+def resolve_boundary_nodes(pdo, d, boundary_nodes='auto'):
+    """Returns 'gauss' or 'chebyshev' for the requested BOUNDARY_NODES option."""
+    choice = str(boundary_nodes).lower()
+    if choice not in BOUNDARY_NODES:
+        raise ValueError("boundary_nodes must be one of %s, got %r" % (BOUNDARY_NODES, boundary_nodes))
+    mixed = has_mixed_terms(pdo, d)
+    if choice == 'auto':
+        return 'gauss' if mixed else 'chebyshev'
+    if choice == 'chebyshev' and mixed:
+        raise ValueError("boundary_nodes='chebyshev' (drop-corner faces) cannot discretize mixed "
+                         "second-order terms (c12/c13/c23); use 'gauss' or 'auto'.")
+    return choice
+
+
 # HPS Multidomain class for handling multidomain discretizations and solutions
 class HPS_Multidomain:
     
-    def __init__(self, pdo, domain, a, p, d, periodic_bc=False, neumann_faces=()):
+    def __init__(self, pdo, domain, a, p, d, periodic_bc=False, neumann_faces=(), boundary_nodes='auto'):
         """
         Initializes the HPS multidomain solver with domain information and discretization parameters.
         
@@ -45,6 +78,8 @@ class HPS_Multidomain:
         - periodic_bc (bool): If True, the left/right (x) domain faces are glued together.
         - neumann_faces (tuple of str): 2D only. Domain faces ('x_lo', 'x_hi', 'y_lo', 'y_hi')
           whose points are unknowns held by a single leaf; see I_single in get_unique_inds.
+        - boundary_nodes (str): which nodes the leaf faces (and so the interface unknowns) use.
+          See BOUNDARY_NODES.
         """
         self.pdo    = pdo
         self.domain = domain
@@ -61,20 +96,12 @@ class HPS_Multidomain:
         if periodic_bc and {'x_lo', 'x_hi'} & set(self.neumann_faces):
             raise ValueError("the x faces cannot be both periodic and Neumann.")
 
-        # For interpolation:
-        self.interpolate = True
-        self.q = self.p - 1
+        # Face nodes: Gauss-Legendre (interpolate=True, q = p-1 per face dimension) or
+        # Chebyshev with corners/edges dropped (interpolate=False, q = p-2).
+        self.boundary_nodes = resolve_boundary_nodes(pdo, d, boundary_nodes)
+        self.interpolate = (self.boundary_nodes == 'gauss')
+        self.q = self.p - 1 if self.interpolate else self.p - 2
 
-        
-        if d==2:
-            if (pdo.c12 is None):
-                self.interpolate = False
-                self.q = self.p - 2
-        else: # d==3
-            if (pdo.c12 is None) and (pdo.c13 is None) and (pdo.c23 is None):
-                self.interpolate = False
-                self.q = self.p - 2
-        
 
         n = (self.domain[:,1] - self.domain[:,0]) / (2*self.a)
         # if n is a numpy array, make it a tensor

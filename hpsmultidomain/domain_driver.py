@@ -186,6 +186,7 @@ class Domain_Driver(AbstractHPSSolver):
         use_iti_maps=False,
         impedance_eta=None,
         bc_types=None,
+        boundary_nodes='auto',
     ):
         """
         Initializes the domain and discretization for solving a PDE.
@@ -209,6 +210,11 @@ class Domain_Driver(AbstractHPSSolver):
           (uu_neu in solve_dir_full); without data, du/dn = 0. Box geometries only (not
           mapped ones). See the boundary-condition notes at the top of this module and
           _assemble_neumann_blocks.
+        - boundary_nodes: leaf face nodes. 'auto' (default): Gauss-Legendre if the operator has
+          a mixed term (c12/c13/c23 not None), else drop-corner Chebyshev. 'gauss': Gauss-Legendre
+          always (q = p-1 per face dimension; no ItI, no uncondensed assembly). 'chebyshev':
+          drop-corner always (q = p-2); refused for an operator with mixed terms. See
+          hps_multidomain_disc.BOUNDARY_NODES.
         """
         self.d = d
         self.kh = kh
@@ -227,7 +233,7 @@ class Domain_Driver(AbstractHPSSolver):
         self.impedance_eta = kh if impedance_eta is None else impedance_eta
         self.box_geometry = box_geom # The full BoxGeometry object
         self.box_geom     = self.box_geometry.bounds.T # The array itself
-        self.hps_disc(self.box_geom,a,p,d,pdo_op,periodic_bc)
+        self.hps_disc(self.box_geom,a,p,d,pdo_op,periodic_bc,boundary_nodes=boundary_nodes)
 
     ################### Required functions for parent class AbstractHPSSolver #####################
 
@@ -422,7 +428,7 @@ class Domain_Driver(AbstractHPSSolver):
 
             
     ############################### HPS discretization and panel split #####################
-    def hps_disc(self,box_geom,a,p,d,pdo_op,periodic_bc):
+    def hps_disc(self,box_geom,a,p,d,pdo_op,periodic_bc,boundary_nodes='auto'):
 
         if isinstance(a, (int, float)):
             a = np.array([a] * d)
@@ -437,7 +443,8 @@ class Domain_Driver(AbstractHPSSolver):
         neumann_faces = () if self.bc_types is None else \
             tuple(face for face, kind in self.bc_types.items() if kind == 'neumann')
         HPS_multi = hpsmultidomain.hps_multidomain_disc.HPS_Multidomain(pdo_op,box_geom,a,p,d, periodic_bc=periodic_bc,
-                                                                        neumann_faces=neumann_faces)
+                                                                        neumann_faces=neumann_faces,
+                                                                        boundary_nodes=boundary_nodes)
 
         self.hps = HPS_multi
 
@@ -663,7 +670,8 @@ class Domain_Driver(AbstractHPSSolver):
                     "This discretization is singular, so A_CC cannot be factorized: with Gauss faces "
                     "(interpolate=True) the leaf map from face data to the Chebyshev boundary has a "
                     "kernel (rank %d of %d), and with no Dirichlet face nothing pins it. Make at least "
-                    "one face Dirichlet, or use Chebyshev faces." % (rank, G.shape[1]))
+                    "one face Dirichlet, or use drop-corner Chebyshev faces (boundary_nodes='chebyshev', "
+                    "possible only without mixed terms)." % (rank, G.shape[1]))
 
     def _require_uncondensed_supported(self):
         if self.has_neumann:
@@ -671,7 +679,8 @@ class Domain_Driver(AbstractHPSSolver):
                                       "DtN path only (statically_condense=True).")
         if self.hps.interpolate:
             raise NotImplementedError(
-                "statically_condense=False is currently supported only for non-interpolating square/cube cases."
+                "statically_condense=False is currently supported only for non-interpolating square/cube "
+                "cases (drop-corner faces: boundary_nodes='chebyshev' or 'auto' without mixed terms)."
             )
 
     def _get_uncondensed_indices(self):
@@ -712,7 +721,9 @@ class Domain_Driver(AbstractHPSSolver):
             raise NotImplementedError("ItI maps are currently unsupported with Neumann faces; Neumann "
                                       "is planned for the statically condensed DtN path only.")
         if self.hps.interpolate:
-            raise NotImplementedError("ItI maps are currently supported only for non-interpolating square/cube cases.")
+            raise NotImplementedError("ItI maps are currently supported only for non-interpolating square/cube "
+                                      "cases (drop-corner faces: boundary_nodes='chebyshev' or 'auto' without "
+                                      "mixed terms).")
 
     def _get_surface_device(self):
         if self.sparse_assembly == 'reduced_gpu':
