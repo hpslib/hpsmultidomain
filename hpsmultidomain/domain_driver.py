@@ -817,6 +817,25 @@ class Domain_Driver(AbstractHPSSolver):
         self.iti_nint = self.iti_ndirected
         self.iti_size_ext = size_ext
 
+        # Leaves with the same local interior/exterior split (which of their faces lie on
+        # the domain boundary: at most 3^d kinds) form a group. With constant coefficients
+        # every leaf has the same DtN map, so the ItI maps are computed once per group and
+        # the per-leaf loops below become one stacked product per group.
+        by_key = {}
+        for box, leaf_data in enumerate(self.iti_leaf_data):
+            by_key.setdefault(leaf_data['local_ext'].tobytes(), []).append(box)
+        self.iti_groups = []
+        for boxes in by_key.values():
+            first = self.iti_leaf_data[boxes[0]]
+            self.iti_groups.append(dict(
+                boxes=np.asarray(boxes),
+                local_int=first['local_int'],
+                local_ext=first['local_ext'],
+                global_int=np.stack([self.iti_leaf_data[b]['global_int'] for b in boxes]),  # (nb, nint)
+                global_ext=np.stack([self.iti_leaf_data[b]['global_ext'] for b in boxes]),  # (nb, next)
+                dup_inds=np.stack([self.iti_leaf_data[b]['dup_inds'] for b in boxes]),      # (nb, size_ext)
+            ))
+
     def _compute_iti_body_flux(self, ff_body_func=None, ff_body_vec=None):
         if (ff_body_func is None) and (ff_body_vec is None):
             return None
@@ -828,6 +847,8 @@ class Domain_Driver(AbstractHPSSolver):
 
     def _build_iti_system(self, device, verbose):
         self._setup_iti_partitions()
+        if self.hps.constant_coefficients:
+            return self._build_iti_system_grouped(device, verbose)
         eta = self.impedance_eta
 
         tic = time()
@@ -899,12 +920,78 @@ class Domain_Driver(AbstractHPSSolver):
         t_dict['toc_sparse'] = toc_sparse
         return t_dict
 
+    def _iti_leaf_maps(self, T, loc_int, loc_ext):
+        """
+        ItI maps of one leaf from its DtN map T. Local ItI convention: for
+        flux = Tcc u_int + Tcx u_ext, incoming impedance is g = i eta u_int - flux and
+        outgoing impedance is h = i eta u_int + flux, so h = R g + B u_ext.
+        """
+        eta = self.impedance_eta
+        Tcc = T[np.ix_(loc_int, loc_int)]
+        Tcx = T[np.ix_(loc_int, loc_ext)]
+        Icc = np.eye(len(loc_int), dtype=np.complex128)
+        M_inv = np.linalg.inv(1j * eta * Icc - Tcc)
+        return dict(dir_M_inv=M_inv, dir_T_cc=Tcc, dir_T_cx=Tcx,
+                    dir_R=(Tcc + 1j * eta * Icc) @ M_inv, dir_B=2j * eta * (M_inv @ Tcx),
+                    dir_body_map=2j * eta * M_inv)
+
+    def _build_iti_system_grouped(self, device, verbose):
+        """
+        _build_iti_system for constant coefficients: one DtN map, one set of ItI maps per
+        leaf group (self.iti_groups), and R_dir / B_dir assembled per group without a
+        per-leaf loop. Each leaf's iti_leaf_data entries refer to its group's arrays.
+        """
+        tic = time()
+        T = self.hps.get_DtN_reference(device).numpy().astype(np.complex128)
+        toc_DtN = time() - tic
+
+        tic = time()
+        ndirected = self.iti_ndirected
+        next_bdry = len(self.I_Xtot)
+        R_rows, R_cols, R_vals = [], [], []
+        B_rows, B_cols, B_vals = [], [], []
+        for group in self.iti_groups:
+            maps = self._iti_leaf_maps(T, group['local_int'], group['local_ext'])
+            group['maps'] = maps
+            for b in group['boxes']:
+                self.iti_leaf_data[b].update(maps)   # shared references, not copies
+            gi, ge, nb = group['global_int'], group['global_ext'], len(group['boxes'])
+            for M, cols, rows_out, cols_out, vals_out in ((maps['dir_R'], gi, R_rows, R_cols, R_vals),
+                                                          (maps['dir_B'], ge, B_rows, B_cols, B_vals)):
+                if M.size == 0:
+                    continue
+                i, j = np.nonzero(M)                 # like csr_matrix(M): no stored zeros
+                rows_out.append(gi[:, i].ravel())
+                cols_out.append(cols[:, j].ravel())
+                vals_out.append(np.tile(M[i, j], nb))
+
+        cat = lambda xs, dt: np.concatenate(xs) if xs else np.zeros(0, dtype=dt)
+        R_dir = sp.csr_matrix((cat(R_vals, np.complex128), (cat(R_rows, int), cat(R_cols, int))),
+                              shape=(ndirected, ndirected), dtype=np.complex128)
+        B_dir = sp.csr_matrix((cat(B_vals, np.complex128), (cat(B_rows, int), cat(B_cols, int))),
+                              shape=(ndirected, next_bdry), dtype=np.complex128)
+        self.iti_R_dir = R_dir
+        self.iti_B_dir = B_dir
+
+        Idirected = speye(ndirected, format='csr', dtype=np.complex128)
+        self.A_CC = (Idirected - self.iti_swap @ R_dir).tocsr()
+        self.A_CX = -(self.iti_swap @ B_dir).tocsr()
+        self.A_XC = sp.csr_matrix((next_bdry, ndirected), dtype=np.complex128)
+        self.A_XX = sp.csr_matrix((next_bdry, next_bdry), dtype=np.complex128)
+        toc_sparse = time() - tic
+        return dict(toc_DtN=toc_DtN, toc_sparse=toc_sparse)
+
     def _get_iti_body_local(self, ff_body_func=None, ff_body_vec=None):
         body_flux = self._compute_iti_body_flux(ff_body_func=ff_body_func, ff_body_vec=ff_body_vec)
         if body_flux is None:
             return None
 
         rhs_local = np.zeros((self.iti_ndirected, body_flux.shape[-1]), dtype=np.complex128)
+        if self.hps.constant_coefficients:
+            for group in self.iti_groups:
+                flux = body_flux[group['boxes']][:, group['local_int']]          # (nb, nint, nrhs)
+                rhs_local[group['global_int']] = group['maps']['dir_body_map'] @ flux
+            return rhs_local
         for box, leaf_data in enumerate(self.iti_leaf_data):
             rows = leaf_data['global_int']
             loc_int = leaf_data['local_int']
@@ -950,6 +1037,18 @@ class Domain_Driver(AbstractHPSSolver):
 
         total_surface = int(self.hps.nboxes) * self.iti_size_ext
         surface_dup = np.zeros((total_surface, boundary_np.shape[-1]), dtype=np.complex128)
+
+        if self.hps.constant_coefficients:
+            # the loop below, one stacked product per leaf group
+            for group in self.iti_groups:
+                maps = group['maps']
+                boundary_leaf = boundary_np[group['global_ext']]               # (nb, next, nrhs)
+                rhs = sol_dir[group['global_int']] + maps['dir_T_cx'] @ boundary_leaf
+                if body_flux is not None:
+                    rhs += body_flux[group['boxes']][:, group['local_int']]
+                surface_dup[group['dup_inds'][:, group['local_int']]] = maps['dir_M_inv'] @ rhs
+                surface_dup[group['dup_inds'][:, group['local_ext']]] = boundary_leaf
+            return torch.from_numpy(surface_dup[self.hps.I_unique.detach().cpu().numpy()])
 
         for box, leaf_data in enumerate(self.iti_leaf_data):
             rows = leaf_data['global_int']

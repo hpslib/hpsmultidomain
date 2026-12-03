@@ -196,10 +196,47 @@ def test_neumann_and_periodic_agree():
     assert _rel(s_n, s_o) < 1e-10
 
 
-def test_iti_agrees():
-    # ItI still loops over leaves (commit 2 groups it); it reads the expanded DtN view
-    kh = 6.0
-    (_, s_o), (_, s_n) = _solve_both(2, 10, 4, _op(2, c=-kh**2), kh=kh, use_iti_maps=True)
+# ----------------------------------------------------------------------------
+# ItI: with constant coefficients the maps are computed once per leaf group
+# ----------------------------------------------------------------------------
+def _iti_both(d, p, n, kh, eta=None):
+    doms = _both(d, p, n, _op(d, c=-kh**2), kh=kh, use_iti_maps=True, impedance_eta=eta)
+    for dom in doms:
+        dom.build("reduced_cpu", "superLU", verbose=False)
+    return doms
+
+
+@pytest.mark.parametrize("d,p,n,ngroups", [(2, 8, 2, 4), (2, 8, 4, 9), (3, 6, 2, 8), (3, 6, 3, 27)])
+def test_iti_groups(d, p, n, ngroups):
+    _, new = _iti_both(d, p, n, kh=5.0)
+    assert len(new.iti_groups) == ngroups          # leaves by which faces touch the boundary
+    assert sum(len(g['boxes']) for g in new.iti_groups) == n**d
+    for g in new.iti_groups:                       # every leaf refers to its group's arrays
+        for b in g['boxes']:
+            assert new.iti_leaf_data[b]['dir_M_inv'] is g['maps']['dir_M_inv']
+
+
+@pytest.mark.parametrize("d,p,n,kh,eta", [(2, 10, 4, 6.0, None), (2, 8, 3, 4.0, 2.5), (3, 6, 3, 5.0, None)])
+def test_iti_matrices_agree(d, p, n, kh, eta):
+    old, new = _iti_both(d, p, n, kh, eta)
+    for name in ("iti_R_dir", "iti_B_dir", "A_CC", "A_CX"):
+        A_o, A_n = getattr(old, name), getattr(new, name)
+        assert A_o.shape == A_n.shape, name
+        assert abs(A_o - A_n).max() <= 1e-12 * max(abs(A_o).max(), 1.0), name
+    for b in range(n**d):                          # per-leaf maps, as test_iti_maps reads them
+        for key in ("dir_M_inv", "dir_T_cx", "dir_R", "dir_B", "dir_body_map"):
+            M_o, M_n = old.iti_leaf_data[b][key], new.iti_leaf_data[b][key]
+            assert M_o.shape == M_n.shape
+            if M_o.size:
+                assert np.abs(M_o - M_n).max() <= 1e-12 * max(np.abs(M_o).max(), 1.0)
+
+
+@pytest.mark.parametrize("d,p,n,kh", [(2, 10, 4, 6.0), (3, 6, 3, 5.0)])
+def test_iti_agrees(d, p, n, kh):
+    # full solves with a body load: grouped body flux and boundary reconstruction
+    (_, s_o), (_, s_n) = _solve_both(d, p, n, _op(d, c=-kh**2), kh=kh, use_iti_maps=True)
+    assert _rel(s_n, s_o) < 1e-10
+    (_, s_o), (_, s_n) = _solve_both(d, p, n, _op(d, c=-kh**2), kh=kh, use_iti_maps=True, ff_body=None)
     assert _rel(s_n, s_o) < 1e-10
 
 
