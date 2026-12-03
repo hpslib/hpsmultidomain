@@ -62,10 +62,78 @@ def resolve_boundary_nodes(pdo, d, boundary_nodes='auto'):
     return choice
 
 
+# Constant-coefficient path. With every PDE coefficient constant, all leaves have
+# the same Aloc (they share one reference discretization and one size), so
+# get_DtNs factors A_cc once and treats the leaves as right-hand-side columns
+# (leaf_ops.get_DtNs_constant), and sparse_mat repeats one DtN map down the diagonal.
+#   False   (default) per-leaf path
+#   'auto'  constant path if is_constant_pdo finds every coefficient constant
+#   True    constant path; raises if a coefficient is not constant
+# Constancy is exact equality over all collocation points: pdo.const / pdo.ones
+# pass, coefficients of a mapped (curved) geometry do not. Results agree with the
+# per-leaf path to round-off, not bit for bit.
+CONSTANT_COEFFICIENTS = (False, 'auto', True)
+PDO_COEFFS = {2: ('c11', 'c22', 'c12', 'c1', 'c2', 'c'),
+              3: ('c11', 'c22', 'c33', 'c12', 'c13', 'c23', 'c1', 'c2', 'c3', 'c')}
+
+
+def is_constant_pdo(pdo, d, xx, chunk=2**20):
+    """True if every coefficient of pdo that is not None takes one value at all rows of xx."""
+    for name in PDO_COEFFS[d]:
+        func = getattr(pdo, name, None)
+        if func is None:
+            continue
+        ref = None
+        for i in range(0, xx.shape[0], chunk):
+            vals = torch.as_tensor(func(xx[i:i + chunk])).flatten()
+            if ref is None:
+                ref = vals[0]
+            if not torch.all(vals == ref):
+                return False
+    return True
+
+
+def resolve_constant_coefficients(pdo, d, xx, constant_coefficients=False):
+    """Returns True if the constant-coefficient path should be used; see CONSTANT_COEFFICIENTS."""
+    choice = constant_coefficients
+    if isinstance(choice, str):
+        choice = {'auto': 'auto', 'true': True, 'false': False}.get(choice.lower(), choice)
+    if not (choice is True or choice is False or choice == 'auto'):
+        raise ValueError("constant_coefficients must be one of %s, got %r"
+                         % (CONSTANT_COEFFICIENTS, constant_coefficients))
+    if choice is False:
+        return False
+    constant = is_constant_pdo(pdo, d, xx)
+    if choice is True and not constant:
+        raise ValueError("constant_coefficients=True, but a PDE coefficient is not constant over the "
+                         "domain (a mapped geometry also gives variable coefficients); use 'auto' or False.")
+    return constant
+
+
+def block_diag_repeat(block, nblocks):
+    """
+    CSR matrix with nblocks copies of the dense square block on its diagonal; the same
+    matrix as sp.kron(sp.identity(nblocks), block) or sp.block_diag([block]*nblocks),
+    built by tiling one block's CSR arrays (~5x faster than kron for 1e8-6e8 nonzeros, Dec 2026).
+    """
+    B = sp.csr_matrix(block)
+    m, nnz = B.shape[0], B.nnz
+    total = nnz * nblocks
+    idx = np.int64 if max(total, m * nblocks) > np.iinfo(np.int32).max else np.int32
+    offs = np.arange(nblocks, dtype=idx)
+    indptr = np.empty(m * nblocks + 1, dtype=idx)
+    indptr[:-1] = (B.indptr[:-1].astype(idx)[None, :] + nnz * offs[:, None]).ravel()
+    indptr[-1] = total
+    indices = (B.indices.astype(idx)[None, :] + m * offs[:, None]).ravel()
+    data = np.tile(B.data, nblocks)
+    return sp.csr_matrix((data, indices, indptr), shape=(m * nblocks, m * nblocks), copy=False)
+
+
 # HPS Multidomain class for handling multidomain discretizations and solutions
 class HPS_Multidomain:
     
-    def __init__(self, pdo, domain, a, p, d, periodic_bc=False, neumann_faces=(), boundary_nodes='auto'):
+    def __init__(self, pdo, domain, a, p, d, periodic_bc=False, neumann_faces=(), boundary_nodes='auto',
+                 constant_coefficients=False):
         """
         Initializes the HPS multidomain solver with domain information and discretization parameters.
         
@@ -80,6 +148,8 @@ class HPS_Multidomain:
           whose points are unknowns held by a single leaf; see I_single in get_unique_inds.
         - boundary_nodes (str): which nodes the leaf faces (and so the interface unknowns) use.
           See BOUNDARY_NODES.
+        - constant_coefficients (False, 'auto' or True): use one factorization for all leaves
+          when the PDE coefficients are constant. See CONSTANT_COEFFICIENTS.
         """
         self.pdo    = pdo
         self.domain = domain
@@ -145,6 +215,7 @@ class HPS_Multidomain:
         self.xx_active = self.xx_ext[self.I_unique,:]
         
         self.xx_tot = self.grid_xx.flatten(start_dim=0,end_dim=-2)
+        self.constant_coefficients = resolve_constant_coefficients(pdo, d, self.xx_tot, constant_coefficients)
     
     def sparse_mat(self, device, verbose=False):
         """
@@ -160,6 +231,16 @@ class HPS_Multidomain:
         """
         #print("Building DtNs")
         tic = time()
+        if self.constant_coefficients:
+            # every leaf has the same DtN map: repeat it down the diagonal, without the
+            # dense (nboxes, size_ext, size_ext) host tensor
+            DtN_ref = self.get_DtN_reference(device)
+            toc_DtN = time() - tic
+            tic = time()
+            sp_mat = block_diag_repeat(DtN_ref.numpy(), int(self.nboxes))
+            toc_csr_scipy = time() - tic
+            print("Assembled sparse matrix")
+            return sp_mat, dict(toc_DtN=toc_DtN, toc_sparse=toc_csr_scipy)
         DtN_loc = self.get_DtNs(device,'build')
         toc_DtN = time() - tic
         """
@@ -474,6 +555,16 @@ class HPS_Multidomain:
             size_ext = 2*q[1] + 2*q[0]
         else: #d == 3
             size_ext = 2*q[1]*q[2] + 2*q[0]*q[2] + 2*q[0]*q[1]
+
+        if self.constant_coefficients:
+            out = leaf_ops.get_DtNs_constant(*self._leaf_args(device), nboxes, device, mode,
+                                             self.interpolate,
+                                             data.to(device) if mode == 'solve' else torch.zeros(1, size_ext, 1),
+                                             ff_body_func, ff_body_vec, uu_true)
+            if mode == 'build':
+                # same shape as the per-leaf path: a broadcast view, no copies
+                out = out.unsqueeze(0).expand(int(nboxes), -1, -1)
+            return out
         
         # For Gaussian we might need p^2, not (p-2)^2:
         if (mode == 'build'):
@@ -534,6 +625,23 @@ class HPS_Multidomain:
             Aloc_chunkinit = int(Aloc_chunklist[0])
             j += chunk_size
         return DtNs
+
+    def _leaf_args(self, device):
+        """The shared reference-leaf operators, on device, in leaf_ops argument order."""
+        H = self.H
+        return (self.p, self.q, self.d, self.grid_xx.to(device),
+                torch.tensor(H.Nx).to(device), torch.tensor(H.Nxc).to(device),
+                torch.tensor(H.JJ.Jx).to(device), torch.tensor(H.JJ.Jc).to(device),
+                torch.tensor(H.JJ.Jxreorder).to(device), torch.tensor(H.JJ.Jxunique).to(device),
+                H.Ds.to(device), torch.tensor(H.Interp_mat).to(device),
+                torch.tensor(H.Interp_mat_reverse).to(device), torch.tensor(H.Interp_mat_unique).to(device),
+                self.pdo)
+
+    def get_DtN_reference(self, device):
+        """The DtN map shared by every leaf (constant_coefficients only), on the host."""
+        if not self.constant_coefficients:
+            raise ValueError("get_DtN_reference needs constant_coefficients; leaf DtN maps differ otherwise")
+        return self.get_DtNs(device, 'build')[0].contiguous()
 
     # Input: uu_sol on I_unique
     def solve(self,device,uu_sol,ff_body_func=None,ff_body_vec=None,uu_true=None):

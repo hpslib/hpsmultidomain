@@ -51,6 +51,9 @@ def build_parser():
     parser.add_argument('--boundary_nodes', type=str, required=False, default='auto',
                         choices=['auto', 'gauss', 'chebyshev'],
                         help="leaf face nodes: 'auto' (Gauss iff mixed terms), 'gauss' or 'chebyshev' (drop-corner)")
+    parser.add_argument('--constant_coefficients', type=str, required=False, default='false',
+                        choices=['false', 'auto', 'true'],
+                        help="one leaf factorization for all leaves when the PDE coefficients are constant")
 
     parser.add_argument('--test_components', type=bool, required=False, default=False)
     parser.add_argument('--visualize', type=bool, required=False, default=False)
@@ -83,6 +86,8 @@ def normalize_args(args):
     args.p = _expand_dim_arg(args.p, (args.p0, args.p1, args.p2), args.d, "p")
     if getattr(args, "boundary_nodes", None) is None:  # Namespaces built in code may omit it
         args.boundary_nodes = 'auto'
+    if getattr(args, "constant_coefficients", None) is None:
+        args.constant_coefficients = False
     return args
 
 
@@ -123,7 +128,8 @@ def run_from_args(args):
     print("a = ", a)
 
     dom = Domain_Driver(box_geom, op, kh, a, p=p, d=args.d, periodic_bc=args.periodic_bc,
-                        boundary_nodes=args.boundary_nodes)
+                        boundary_nodes=args.boundary_nodes,
+                        constant_coefficients=args.constant_coefficients)
 
     print(args.sparse_assembly)
     build_info = build_operator_with_info(dom, args, box_geom, kh)

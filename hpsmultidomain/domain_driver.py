@@ -187,6 +187,7 @@ class Domain_Driver(AbstractHPSSolver):
         impedance_eta=None,
         bc_types=None,
         boundary_nodes='auto',
+        constant_coefficients=False,
     ):
         """
         Initializes the domain and discretization for solving a PDE.
@@ -215,6 +216,12 @@ class Domain_Driver(AbstractHPSSolver):
           always (q = p-1 per face dimension; no ItI, no uncondensed assembly). 'chebyshev':
           drop-corner always (q = p-2); refused for an operator with mixed terms. See
           hps_multidomain_disc.BOUNDARY_NODES.
+        - constant_coefficients: False (default) builds and factors each leaf separately. 'auto'
+          uses one factorization for all leaves if every PDE coefficient is constant (exact
+          equality at all collocation points); True does so and raises if one is not. The leaf
+          DtN build, body-load reduction and leaf solves then cost one leaf plus matrix products;
+          the global sparse factorization is unchanged. See
+          hps_multidomain_disc.CONSTANT_COEFFICIENTS.
         """
         self.d = d
         self.kh = kh
@@ -233,7 +240,8 @@ class Domain_Driver(AbstractHPSSolver):
         self.impedance_eta = kh if impedance_eta is None else impedance_eta
         self.box_geometry = box_geom # The full BoxGeometry object
         self.box_geom     = self.box_geometry.bounds.T # The array itself
-        self.hps_disc(self.box_geom,a,p,d,pdo_op,periodic_bc,boundary_nodes=boundary_nodes)
+        self.hps_disc(self.box_geom,a,p,d,pdo_op,periodic_bc,boundary_nodes=boundary_nodes,
+                      constant_coefficients=constant_coefficients)
 
     ################### Required functions for parent class AbstractHPSSolver #####################
 
@@ -428,7 +436,7 @@ class Domain_Driver(AbstractHPSSolver):
 
             
     ############################### HPS discretization and panel split #####################
-    def hps_disc(self,box_geom,a,p,d,pdo_op,periodic_bc,boundary_nodes='auto'):
+    def hps_disc(self,box_geom,a,p,d,pdo_op,periodic_bc,boundary_nodes='auto',constant_coefficients=False):
 
         if isinstance(a, (int, float)):
             a = np.array([a] * d)
@@ -444,7 +452,8 @@ class Domain_Driver(AbstractHPSSolver):
             tuple(face for face, kind in self.bc_types.items() if kind == 'neumann')
         HPS_multi = hpsmultidomain.hps_multidomain_disc.HPS_Multidomain(pdo_op,box_geom,a,p,d, periodic_bc=periodic_bc,
                                                                         neumann_faces=neumann_faces,
-                                                                        boundary_nodes=boundary_nodes)
+                                                                        boundary_nodes=boundary_nodes,
+                                                                        constant_coefficients=constant_coefficients)
 
         self.hps = HPS_multi
 

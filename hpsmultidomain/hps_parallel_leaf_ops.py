@@ -322,3 +322,123 @@ def get_DtNs_helper(p,q,d,xxloc,Nx,Nxc,Jx,Jc,Jxreo,Jxun,Ds,Intmap,Intmap_rev,Int
             CHUNK_LOG.append((mode, int(b2-b1)))
         nchunks += 1
     return DtNs.cpu(),chunk_list[:nchunks]
+
+
+# ----------------------------------------------------------------------------
+# Constant-coefficient path
+# ----------------------------------------------------------------------------
+# With constant PDE coefficients every leaf has the same Aloc (all leaves share
+# one reference discretization and one size), so A_cc is factored once and the
+# leaves enter only as right-hand-side columns. HPS_Multidomain.get_DtNs calls
+# get_DtNs_constant instead of get_DtNs_helper when constant_coefficients is set.
+# form_DtNs above is left as is: it is the reference this path is tested against.
+
+# bytes of right-hand-side work per chunk of leaves (the factorization is shared)
+CONST_CHUNK_BYTES = 5e8
+
+
+def _cols(X):
+    """(nb, m, nrhs) -> (m, nb*nrhs): one column per leaf and right-hand side."""
+    return X.permute(1, 0, 2).reshape(X.shape[1], -1)
+
+
+def _uncols(Y, nb):
+    """(m, nb*nrhs) -> (nb, m, nrhs), the inverse of _cols."""
+    return Y.reshape(Y.shape[0], nb, -1).permute(1, 0, 2)
+
+
+def _body_load(p, d, xxloc, Jc, b1, b2, nrhs, dtype, ff_body_func, ff_body_vec):
+    """
+    Body load at the interior points Jc of leaves b1:b2, shape (nb, nint, nrhs).
+    The dtype is promoted to the body load's (a complex load gives a complex result).
+    """
+    nb = b2 - b1
+    nint = int(np.prod(p - 2))
+    f = torch.zeros(nb, nint, nrhs, device=xxloc.device, dtype=dtype)
+    if ff_body_func is not None:
+        tmp = ff_body_func(xxloc[b1:b2, Jc].reshape(nb * nint, d)).reshape(nb, nint, nrhs)
+        f = f.to(torch.promote_types(f.dtype, tmp.dtype)) + tmp
+    if ff_body_vec is not None:
+        P = int(np.prod(p))
+        tmp = ff_body_vec[b1 * P:b2 * P].reshape(nb, P, nrhs)[:, Jc]
+        f = f.to(torch.promote_types(f.dtype, tmp.dtype)) + tmp
+    return f
+
+
+def get_DtNs_constant(p,q,d,xxloc,Nx,Nxc,Jx,Jc,Jxreo,Jxun,Ds,Intmap,Intmap_rev,Intmap_unq,pdo,\
+                      nboxes,device,mode,interpolate,data,ff_body_func,ff_body_vec,uu_true):
+    """
+    get_DtNs for constant coefficients; same arguments as get_DtNs_helper except that
+    nboxes replaces box_start/box_end/chunk_init. Returns, on the host:
+    - 'build':       the reference leaf's DtN map, shape (size_ext, size_ext)
+    - 'reduce_body': (nboxes, size_ext, 1), as form_DtNs
+    - 'solve':       (nboxes, prod(p), 2*nrhs), as form_DtNs (solution, then local residual)
+    """
+    args = p,d,xxloc,Nx,Nxc,Jx,Jc,Jxreo,Jxun,Ds,Intmap,Intmap_rev,Intmap_unq,pdo
+    if mode == 'build':
+        # One leaf through the reference code path
+        return form_DtNs(*args,0,1,device,'build',interpolate,data,None,None,None)[0].cpu()
+
+    nboxes = int(nboxes)
+    P = int(np.prod(p))
+    Aloc = (get_Aloc_2d if d == 2 else get_Aloc_3d)(p, xxloc, Ds, pdo, 0, 1, device)[0]
+    if ff_body_vec is not None:
+        ff_body_vec = ff_body_vec.to(device)
+
+    if mode == 'reduce_body':
+        nrhs = 1
+        dtype = ff_body_vec.dtype if ff_body_vec is not None else Aloc.dtype
+        lu = {}  # factorization per dtype; a complex chunk needs a complex one
+        out = None
+        per_box = 8 * 4 * (P + Nx.shape[0]) * nrhs
+        step = max(1, int(CONST_CHUNK_BYTES // per_box))
+        for b1 in range(0, nboxes, step):
+            b2 = min(nboxes, b1 + step)
+            f = _body_load(p, d, xxloc, Jc, b1, b2, nrhs, dtype, ff_body_func, ff_body_vec)
+            if f.dtype not in lu:
+                lu[f.dtype] = torch.linalg.lu_factor(Aloc[Jc[:, None], Jc].to(f.dtype))
+            W = torch.linalg.lu_solve(*lu[f.dtype], _cols(f))
+            if not interpolate:
+                h = -(Nx[:, Jc].to(f.dtype) @ W)
+            else:
+                h = -(Intmap_rev.to(f.dtype) @ (Nxc[:, Jc].to(f.dtype) @ W))
+            out = store_chunk(out, nboxes, b1, _uncols(h, b2 - b1).cpu(), torch.device('cpu'))
+        return out
+
+    elif mode == 'solve':
+        nrhs = data.shape[-1]
+        dtype = data.dtype
+        Aloc = Aloc.to(dtype)
+        LU, piv = torch.linalg.lu_factor(Aloc[Jc[:, None], Jc])
+        if not interpolate:
+            Jb = Jx
+            A_cb = Aloc[Jc[:, None], Jx]
+        else:
+            Jb = Jxun
+            A_cb = Aloc[Jc[:, None], Jxun]
+            Intmap_unq = Intmap_unq.to(dtype)
+        A_c = Aloc[Jc]
+        if uu_true is not None:
+            uu_true = uu_true.to(device=device, dtype=dtype)
+
+        out = torch.zeros(nboxes, P, 2 * nrhs, dtype=dtype)
+        per_box = 8 * 4 * P * nrhs * (2 if dtype.is_complex else 1)
+        step = max(1, int(CONST_CHUNK_BYTES // per_box))
+        for b1 in range(0, nboxes, step):
+            b2 = min(nboxes, b1 + step)
+            nb = b2 - b1
+            g = data[b1:b2]
+            ub = g if not interpolate else Intmap_unq.unsqueeze(0) @ g
+            f = _body_load(p, d, xxloc, Jc, b1, b2, nrhs, dtype, ff_body_func, ff_body_vec).to(dtype)
+
+            u = torch.zeros(nb, P, 2 * nrhs, device=device, dtype=dtype)
+            u[:, Jb, :nrhs] = ub
+            uc = torch.linalg.lu_solve(LU, piv, _cols(f) - A_cb @ _cols(ub))
+            u[:, Jc, :nrhs] = _uncols(uc, nb)
+            # local residual, as form_DtNs: against the true solution if one is given
+            ur = u[..., :nrhs] if uu_true is None else uu_true[b1:b2]
+            u[:, Jc, nrhs:] = _uncols(A_c @ _cols(ur), nb) - f
+            out[b1:b2] = u.cpu()
+        return out
+
+    raise ValueError("unknown mode %r" % (mode,))
